@@ -68,16 +68,17 @@ class View:
             for number, other in enumerate(buffers, 1)
             if other.awaiting_approval
         ]
-        if buffer.in_request:
+        state = buffer.status_snapshot()
+        if state["in_request"]:
             request = "in_request"
-        elif buffer.queued:
+        elif state["queued"]:
             request = "queued"
         else:
             request = ""
         approvals = "approval needed in: " + ", ".join(waiting) if waiting else ""
         return (
-            f"    model: {buffer.chat_data['model']}"
-            f" -- tokens: {buffer.tokens}"
+            f"    model: {state['model']}"
+            f" -- tokens: {state['tokens']}"
             f"   buffer: {index + 1} of {len(buffers)}"
             f" {request} "
             f"{approvals}"

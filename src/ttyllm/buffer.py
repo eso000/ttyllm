@@ -15,7 +15,11 @@ class ColorCodeException(Exception):
 
 
 class Buffer:  # pylint: disable=R0902, R0904
-    """one chat: message history, sampling options, looks and pending tool calls"""
+    """one chat: message history, sampling options, looks and pending tool calls
+
+    Readers and writers share one re-entrant lock; multi-field reads use the
+    snapshot methods so the returned values stay consistent.
+    """
 
     TOOLS: bool = False
 
@@ -29,7 +33,7 @@ class Buffer:  # pylint: disable=R0902, R0904
             "normal_color": "\033[37m",
         }
         self.in_request: bool = False
-        self.queued: bool = False
+        self._queued: bool = False
         self.cancel: bool = False
         self.pending_calls: list[dict[str, Any]] = []
         self.tool_depth: int = 0
@@ -116,96 +120,132 @@ class Buffer:  # pylint: disable=R0902, R0904
                 return {"role": m["role"], "content": non_text_content}
             return {"role": m["role"], "content": m["content"]}
 
-        data: dict[str, Any] = {
-            "model": self.chat_data["model"],
-            "stream": self.chat_data["stream"],
-            "think": self.chat_data["think"],
-            "messages": [to_open_ai_msg(msg) for msg in self.chat_data["messages"]],
-            "top_k": self.top_k,
-            "top_p": self.top_p,
-            "temperature": self.temperature,
-            "frequency_penalty": self.repeat_penalty,
-        }
-        if self.chat_data["stream"]:
-            data["stream_options"] = {"include_usage": True}
-        if self.TOOLS:
-            data["tool_choice"] = "auto"
-            data["tools"] = self.chat_data["tools"]
-        return data
+        with self.cond:
+            data: dict[str, Any] = {
+                "model": self.chat_data["model"],
+                "stream": self.chat_data["stream"],
+                "think": self.chat_data["think"],
+                "messages": [to_open_ai_msg(msg) for msg in self.chat_data["messages"]],
+                "top_k": self.top_k,
+                "top_p": self.top_p,
+                "temperature": self.temperature,
+                "frequency_penalty": self.repeat_penalty,
+            }
+            if self.chat_data["stream"]:
+                data["stream_options"] = {"include_usage": True}
+            if self.TOOLS:
+                data["tool_choice"] = "auto"
+                data["tools"] = self.chat_data["tools"]
+            return data
 
     @property
     def ai_name(self) -> str:
         """name displayed for assistant messages"""
-        return self.visual_data["ai_name"]
+        with self.cond:
+            return self.visual_data["ai_name"]
 
     @ai_name.setter
     def ai_name(self, new_name: str) -> None:
         """set the assistant name and redraw"""
-        self.visual_data["ai_name"] = new_name
-        self.notify()
+        self._set_visual("ai_name", new_name)
 
     @property
     def user_name(self) -> str:
         """name displayed for user messages"""
-        return self.visual_data["user_name"]
+        with self.cond:
+            return self.visual_data["user_name"]
 
     @user_name.setter
     def user_name(self, new_name: str) -> None:
         """set the user name and redraw"""
-        self.visual_data["user_name"] = new_name
-        self.notify()
+        self._set_visual("user_name", new_name)
 
     @property
     def ai_color(self) -> str:
         """ANSI color used for assistant messages"""
-        return self.visual_data["ai_color"]
+        with self.cond:
+            return self.visual_data["ai_color"]
 
     @ai_color.setter
     def ai_color(self, new_color: str) -> None:
         """set the assistant color and redraw"""
-        self.visual_data["ai_color"] = self._process_color(new_color)
-        self.notify()
+        self._set_visual("ai_color", self._process_color(new_color))
 
     @property
     def user_color(self) -> str:
         """ANSI color used for user messages"""
-        return self.visual_data["user_color"]
+        with self.cond:
+            return self.visual_data["user_color"]
 
     @user_color.setter
     def user_color(self, new_color: str) -> None:
         """set the user color and redraw"""
-        self.visual_data["user_color"] = self._process_color(new_color)
-        self.notify()
+        self._set_visual("user_color", self._process_color(new_color))
 
     @property
     def normal_color(self) -> str:
         """ANSI color used for system text and names"""
-        return self.visual_data["normal_color"]
+        with self.cond:
+            return self.visual_data["normal_color"]
 
     @normal_color.setter
     def normal_color(self, new_color: str) -> None:
         """set the normal color and redraw"""
-        self.visual_data["normal_color"] = self._process_color(new_color)
-        self.notify()
+        self._set_visual("normal_color", self._process_color(new_color))
+
+    def visual_snapshot(self) -> dict[str, str]:
+        """copy of the visual settings for display"""
+        with self.cond:
+            return dict(self.visual_data)
 
     @property
     def options(self) -> dict[str, Any]:
         """sampling options, read from the nested options dict when present"""
-        if "options" in self.chat_data:
-            return self.chat_data["options"]
-        return {
-            "top_k": self.top_k,
-            "top_p": self.top_p,
-            "temperature": self.temperature,
-            "repeat_penalty": self.repeat_penalty,
-        }
+        with self.cond:
+            if "options" in self.chat_data:
+                return dict(self.chat_data["options"])
+            return {
+                "top_k": self.top_k,
+                "top_p": self.top_p,
+                "temperature": self.temperature,
+                "repeat_penalty": self.repeat_penalty,
+            }
+
+    @property
+    def model(self) -> str:
+        """model name used for the next request"""
+        with self.cond:
+            return self.chat_data["model"]
+
+    @model.setter
+    def model(self, model: str) -> None:
+        """switch the model and redraw"""
+        with self.cond:
+            self.chat_data["model"] = model
+            self.updated = True
+            self.cond.notify()
+
+    @property
+    def stream(self) -> bool:
+        """whether replies are streamed"""
+        with self.cond:
+            return self.chat_data["stream"]
+
+    @stream.setter
+    def stream(self, stream: bool) -> None:
+        """turn streaming on or off and redraw"""
+        with self.cond:
+            self.chat_data["stream"] = stream
+            self.updated = True
+            self.cond.notify()
 
     @property
     def top_k(self) -> Any:
         """top_k sampling option"""
-        if "options" in self.chat_data:
-            return self.chat_data["options"].get("top_k", 0)
-        return self.chat_data.get("top_k", 0)
+        with self.cond:
+            if "options" in self.chat_data:
+                return self.chat_data["options"].get("top_k", 0)
+            return self.chat_data.get("top_k", 0)
 
     @top_k.setter
     def top_k(self, top_k: Any) -> None:
@@ -218,9 +258,10 @@ class Buffer:  # pylint: disable=R0902, R0904
     @property
     def top_p(self) -> Any:
         """top_p sampling option"""
-        if "options" in self.chat_data:
-            return self.chat_data["options"].get("top_p", 0)
-        return self.chat_data.get("top_p", 0)
+        with self.cond:
+            if "options" in self.chat_data:
+                return self.chat_data["options"].get("top_p", 0)
+            return self.chat_data.get("top_p", 0)
 
     @top_p.setter
     def top_p(self, top_p: Any) -> None:
@@ -233,9 +274,10 @@ class Buffer:  # pylint: disable=R0902, R0904
     @property
     def temperature(self) -> Any:
         """temperature sampling option"""
-        if "options" in self.chat_data:
-            return self.chat_data["options"].get("temperature", 0)
-        return self.chat_data.get("temperature", 0)
+        with self.cond:
+            if "options" in self.chat_data:
+                return self.chat_data["options"].get("temperature", 0)
+            return self.chat_data.get("temperature", 0)
 
     @temperature.setter
     def temperature(self, temperature: Any) -> None:
@@ -248,9 +290,10 @@ class Buffer:  # pylint: disable=R0902, R0904
     @property
     def repeat_penalty(self) -> Any:
         """repeat penalty sampling option"""
-        if "options" in self.chat_data:
-            return self.chat_data["options"].get("repeat_penalty", 0)
-        return self.chat_data.get("frequency_penalty", 0)
+        with self.cond:
+            if "options" in self.chat_data:
+                return self.chat_data["options"].get("repeat_penalty", 0)
+            return self.chat_data.get("frequency_penalty", 0)
 
     @repeat_penalty.setter
     def repeat_penalty(self, repeat_penalty: Any) -> None:
@@ -297,10 +340,51 @@ class Buffer:  # pylint: disable=R0902, R0904
                 pass
 
     @property
+    def cancelled(self) -> bool:
+        """True when the running request has been cancelled"""
+        with self.cond:
+            return self.cancel
+
+    @property
+    def queued(self) -> bool:
+        """True while a reply waits in the request queue"""
+        with self.cond:
+            return self._queued
+
+    @queued.setter
+    def queued(self, queued: bool) -> None:
+        """mark the buffer as waiting in the request queue"""
+        with self.cond:
+            self._queued = queued
+
+    @property
+    def busy(self) -> bool:
+        """True while a reply is queued or running"""
+        with self.cond:
+            return self.in_request or self._queued
+
+    @property
     def awaiting_approval(self) -> bool:
         """True while any pending tool call is still undecided"""
         with self.cond:
             return any(call["approved"] is None for call in self.pending_calls)
+
+    @property
+    def has_pending(self) -> bool:
+        """True while tool calls are pending"""
+        with self.cond:
+            return len(self.pending_calls) != 0
+
+    def status_snapshot(self) -> dict[str, Any]:
+        """model, token count and request flags for the status line"""
+        with self.cond:
+            return {
+                "model": self.chat_data["model"],
+                "tokens": self.tokens,
+                "in_request": self.in_request,
+                "queued": self.queued,
+                "awaiting_approval": self.awaiting_approval,
+            }
 
     def set_pending(self, calls: list[dict[str, Any]]) -> None:
         """calls: dicts with id, name, args, approved (None = undecided), result"""
@@ -465,6 +549,13 @@ class Buffer:  # pylint: disable=R0902, R0904
                     self.updated = True
                     self.cond.notify()
 
+    def _set_visual(self, key: str, value: str) -> None:
+        """store one visual value and redraw"""
+        with self.cond:
+            self.visual_data[key] = value
+            self.updated = True
+            self.cond.notify()
+
     def _process_color(self, value: str) -> str:
         """turn 8b, 256b or rgb notation into an ANSI color code"""
         octet = r"(?:25[0-5]|2[0-4][0-9]|1[0-9]{2}|[1-9]?[0-9])"
@@ -479,17 +570,35 @@ class Buffer:  # pylint: disable=R0902, R0904
             return f"\033[38;2;{value[4:]}m"
         raise ColorCodeException(f"{value} does not fit acceptable formats")
 
-    def set_normal_color(self, value: str) -> None:
-        """parse value and set the normal color"""
-        self.normal_color = self._process_color(value)
+    def accepts_image(self) -> bool:
+        """True when the last message can take an image, i.e. it is a user message"""
+        with self.cond:
+            return self.chat_data["messages"][-1].get("role") == "user"
 
-    def set_ai_color(self, value: str) -> None:
-        """parse value and set the assistant color"""
-        self.ai_color = self._process_color(value)
+    def add_image(self, image: str) -> None:
+        """append a base64 image to the last message when it is a user message"""
+        with self.cond:
+            last = self.chat_data["messages"][-1]
+            if last.get("role") != "user":
+                return
+            last.setdefault("images", []).append(image)
+            self.updated = True
+            self.cond.notify()
 
-    def set_user_color(self, value: str) -> None:
-        """parse value and set the user color"""
-        self.user_color = self._process_color(value)
+    def remove_images(self) -> None:
+        """drop images from the last message and redraw"""
+        with self.cond:
+            self.chat_data["messages"][-1].pop("images", None)
+            self.updated = True
+            self.cond.notify()
+
+    def export_snapshot(self) -> dict[str, Any]:
+        """visual and chat data copied for export"""
+        with self.cond:
+            return {
+                "visual": dict(self.visual_data),
+                "chat": json.loads(json.dumps(self.chat_data)),
+            }
 
     def set_data(self, data: dict[str, Any]) -> None:
         """replace chat and visual data from an export after validating its shape"""
@@ -503,14 +612,22 @@ class Buffer:  # pylint: disable=R0902, R0904
             return False
 
         if "visual" in data:
-            self.visual_data.update(data["visual"])
+            visual = data["visual"]
+            if not isinstance(visual, dict):
+                visual = {}
+        else:
+            visual = {}
         if "chat" in data:
             data = data["chat"]
+        if not isinstance(data, dict):
+            return
         if _check_dict(data, "model", str):
             return
         if _check_dict(data, "messages", list):
             return
         for msg in data["messages"]:
+            if not isinstance(msg, dict):
+                return
             if _check_dict(msg, "role", str):
                 return
             if _check_dict(msg, "content", str) and _check_dict(
@@ -518,7 +635,12 @@ class Buffer:  # pylint: disable=R0902, R0904
             ):
                 return
         with self.cond:
-            self.chat_data = data
+            chat = dict(self.chat_data)
+            chat.update(data)
+            chat.setdefault("stream", True)
+            chat.setdefault("think", False)
+            self.chat_data = chat
+            self.visual_data.update(visual)
             self.pending_calls = []
             self.updated = True
             self.cond.notify()
@@ -531,56 +653,59 @@ class Buffer:  # pylint: disable=R0902, R0904
 
     def get_text_box_system(self, width: int, last: int = -1) -> TextBox:
         """render the system prompt as a text box"""
-        result = TextBox()
-        res: list[str] = []
-        res += [f"{self.normal_color}system:"]
-        msg_ = self.chat_data["messages"][0]
-        if msg_["content"] == "" or width <= 0:
-            res += [""]
-        else:
-            res_lines = msg_["content"].split("\n")
-            for line in res_lines:
-                if line == "":
-                    res.append("")
-                else:
-                    res += [
-                        f"{self.normal_color}{line[i : i + width]}"
-                        for i in range(0, len(line), width)
-                    ]
-        result.last = last
-        result.lines = res
-        return result
-
-    def get_text_box_data(self, width: int, last: int = -1) -> TextBox:
-        """render the chat data as indented JSON in a text box"""
-        return make_text_box(json.dumps(self.chat_data, indent=4), width, last=last)
-
-    def get_text_box(self, width: int, last: int = -1) -> TextBox:
-        """render the conversation as a text box, including pending tool calls"""
-        result = TextBox()
-        res: list[str] = []
-        if (
-            len(self.chat_data["messages"]) == 1
-            and self.chat_data["messages"][0]["role"] == "system"
-        ):
+        with self.cond:
+            result = TextBox()
+            res: list[str] = []
             res += [f"{self.normal_color}system:"]
             msg_ = self.chat_data["messages"][0]
-            res += text_to_lines(msg_["content"], width, self.normal_color)
+            if msg_["content"] == "" or width <= 0:
+                res += [""]
+            else:
+                res_lines = msg_["content"].split("\n")
+                for line in res_lines:
+                    if line == "":
+                        res.append("")
+                    else:
+                        res += [
+                            f"{self.normal_color}{line[i : i + width]}"
+                            for i in range(0, len(line), width)
+                        ]
             result.last = last
             result.lines = res
             return result
 
-        for msg_ in self.chat_data["messages"]:
-            if msg_["role"] in ("system", "tool") or "tool_calls" in msg_:
-                continue
-            color = self.user_color if msg_["role"] == "user" else self.ai_color
-            name = self.user_name if msg_["role"] == "user" else self.ai_name
-            res += [f"{self.normal_color}{name}:"]
-            res += text_to_lines(msg_["content"], width, color)
-        res += self._pending_lines(width)
-        result.last = last
-        result.lines = res
-        return result
+    def get_text_box_data(self, width: int, last: int = -1) -> TextBox:
+        """render the chat data as indented JSON in a text box"""
+        with self.cond:
+            return make_text_box(json.dumps(self.chat_data, indent=4), width, last=last)
+
+    def get_text_box(self, width: int, last: int = -1) -> TextBox:
+        """render the conversation as a text box, including pending tool calls"""
+        with self.cond:
+            result = TextBox()
+            res: list[str] = []
+            if (
+                len(self.chat_data["messages"]) == 1
+                and self.chat_data["messages"][0]["role"] == "system"
+            ):
+                res += [f"{self.normal_color}system:"]
+                msg_ = self.chat_data["messages"][0]
+                res += text_to_lines(msg_["content"], width, self.normal_color)
+                result.last = last
+                result.lines = res
+                return result
+
+            for msg_ in self.chat_data["messages"]:
+                if msg_["role"] in ("system", "tool") or "tool_calls" in msg_:
+                    continue
+                color = self.user_color if msg_["role"] == "user" else self.ai_color
+                name = self.user_name if msg_["role"] == "user" else self.ai_name
+                res += [f"{self.normal_color}{name}:"]
+                res += text_to_lines(msg_["content"], width, color)
+            res += self._pending_lines(width)
+            result.last = last
+            result.lines = res
+            return result
 
     def _pending_lines(self, width: int) -> list[str]:
         """render the pending tool calls with their status and the approval prompt"""

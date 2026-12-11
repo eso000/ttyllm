@@ -151,6 +151,59 @@ class TestCancel(unittest.TestCase):
         chat.pipe = ()  # type: ignore[assignment]
 
 
+class TestBufferLocking(unittest.TestCase):
+    """Tests that buffer readers and writers share the same lock."""
+
+    def _assert_blocks_while_locked(self, action: Any) -> None:
+        """Action must not finish while the caller holds the buffer lock."""
+        chat = Buffer()
+        done = threading.Event()
+
+        def run() -> None:
+            """Test helper: run the action and report completion."""
+            action(chat)
+            done.set()
+
+        with chat.cond:
+            thread = threading.Thread(target=run)
+            thread.start()
+            self.assertFalse(done.wait(0.1))
+        thread.join(2)
+        self.assertTrue(done.is_set())
+
+    def test_reader_waits_for_the_lock(self) -> None:
+        """A reader waits while the lock is held."""
+        self._assert_blocks_while_locked(lambda chat: chat.options)
+
+    def test_writer_waits_for_the_lock(self) -> None:
+        """A writer waits while the lock is held."""
+        self._assert_blocks_while_locked(lambda chat: setattr(chat, "ai_name", "x"))
+
+    def test_set_data_waits_for_the_lock(self) -> None:
+        """set_data waits while the lock is held."""
+        self._assert_blocks_while_locked(
+            lambda chat: chat.set_data(
+                {
+                    "chat": {
+                        "model": "m",
+                        "messages": [{"role": "user", "content": "hi"}],
+                    }
+                }
+            )
+        )
+
+    def test_readers_are_reentrant(self) -> None:
+        """Readers may be called while the caller already holds the lock."""
+        chat = Buffer()
+        with chat.cond:
+            self.assertEqual(chat.options["top_k"], 30)
+            self.assertIn("model", chat.openai_data)
+            self.assertTrue(chat.get_text_box(80).lines)
+            self.assertTrue(chat.get_text_box_data(80).lines)
+            self.assertIn("model", chat.status_snapshot())
+            self.assertIn("ai_name", chat.visual_snapshot())
+
+
 class TestRequestQueue(unittest.TestCase):
     """Tests for request queue."""
 

@@ -419,7 +419,7 @@ class Requester:
         call = False
         body = body_bytes.decode("utf-8", errors="replace").splitlines()
         done = False
-        while not done and not chat.cancel:
+        while not done and not chat.cancelled:
             body = [x for x in body if x != ""]
             if len(body) == 0:
                 final = self._recv(s, chat.pipe[0])
@@ -451,7 +451,7 @@ class Requester:
         buf = body_bytes
         done = False
         tool_calls_collection: dict[Any, dict[str, Any]] = {}
-        while not done and not chat.cancel:
+        while not done and not chat.cancelled:
             # 1. the size line: "1c7\r\n"
             if b"\r\n" not in buf:
                 data = self._recv(s, chat.pipe[0])
@@ -559,7 +559,7 @@ class Requester:
                     chat.chat_data["messages"].pop()
                 chat.updated = True
                 chat.cond.notify()
-            if chat.cancel:
+            if chat.cancelled:
                 return None
             if isinstance(error, OSError):
                 return f"cannot reach {self.endpoint} - {self._friendly_error(error)}"

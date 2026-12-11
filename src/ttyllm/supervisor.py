@@ -117,16 +117,17 @@ class Supervisor:
     def split(self) -> None:
         """creates new buffer from current"""
         source = self.current_buffer
-        if source.pending_calls:
-            self.show_notification("answer the pending tool calls before splitting")
-            return
         new = Buffer()
         with source.cond:
-            busy = source.in_request or source.queued
-            if not busy:
+            pending = source.has_pending
+            busy = source.busy
+            if not pending and not busy:
                 new.chat_data = json.loads(json.dumps(source.chat_data))
                 new.visual_data = json.loads(json.dumps(source.visual_data))
                 new.tokens = source.tokens
+        if pending:
+            self.show_notification("answer the pending tool calls before splitting")
+            return
         if busy:
             self.show_notification(self.BUSY_MESSAGE)
             return

@@ -86,12 +86,22 @@ flowchart LR
 
 ### Locking rules
 
-- Shared objects own their locks and **mutators take the lock themselves**. A
+- Shared objects own their locks. **Both mutators and readers take the lock
+  themselves**, so a reader is safe even when its caller holds no lock. A
   caller must not hold a lock while doing slow work such as socket reads or
   drawing.
 - `UIState` and `RequestQueue` each have one condition. A `Buffer` has two
   conditions, `cond` (the buffer changed) and `idle` (the request finished),
-  sharing one re-entrant lock.
+  sharing one re-entrant lock. Readers therefore nest safely: a method may be
+  called by a caller that already holds `cond`.
+- For multi-field reads use the snapshots (`options`, `status_snapshot`,
+  `visual_snapshot`) instead of reading several fields separately. Do not hold
+  the buffer lock while drawing or doing slow work.
+- The raw `chat_data`, `visual_data` and `pending_calls` attributes are not
+  independently synchronized; access them under `buffer.cond`.
+- Lock order is `ui → buffer` and `queue → buffer`. Never take the `ui` or
+  `queue` lock while holding the buffer lock, and never notify the UI from
+  inside a buffer lock.
 - `RequestQueue.schedule` takes the queue lock and then the buffer lock. Keep
   that order anywhere both are held.
 - `Ctrl+R` and `Ctrl+E` (regenerate and undo) can wait up to

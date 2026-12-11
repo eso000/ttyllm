@@ -97,11 +97,6 @@ class Commands:
         """the buffer currently shown"""
         return self.sv.current_buffer
 
-    @property
-    def _data(self) -> dict[str, Any]:
-        """chat data of the buffer currently shown"""
-        return self.sv.current_data
-
     def execute(self, command: str) -> bool:
         """run a slash or colon command, False when the user wants to quit"""
         parts = command.split(" ")
@@ -146,24 +141,19 @@ class Commands:
 
     def remove_image(self) -> None:
         """remove images from current message"""
-        with self._buffer.cond:
-            if "images" in self._data["messages"][-1]:
-                self._data["messages"][-1].pop("images")
+        self._buffer.remove_images()
 
     def add_image(self, *args: str) -> None:
         """add image to message -- argument: file name"""
         if len(args) < 1:
             return
-        if self._data["messages"][-1]["role"] != "user":
+        if not self._buffer.accepts_image():
             return
 
         try:
             with open(args[0], "rb") as file:
                 img = base64.b64encode(file.read()).decode("utf-8")
-            with self._buffer.cond:
-                if "images" not in self._data["messages"][-1]:
-                    self._data["messages"][-1]["images"] = []
-                self._data["messages"][-1]["images"].append(img)
+            self._buffer.add_image(img)
 
         except PermissionError:
             self.sv.show_notification(f"insufficient permissions for {args[0]}")
@@ -180,9 +170,7 @@ class Commands:
         """switch model -- argument: model name"""
         if len(args) < 1:
             return
-        with self._buffer.cond:
-            self._data["model"] = args[0]
-        self._buffer.notify()
+        self._buffer.model = args[0]
 
     def import_chat(self, *args: str) -> None:
         """import chat from file -- argument: file name"""
@@ -204,14 +192,7 @@ class Commands:
         """export chat from file -- argument: file name"""
         if len(args) < 1:
             return
-        with self._buffer.cond:
-            data = json.dumps(
-                {
-                    "visual": self._buffer.visual_data,
-                    "chat": self._data,
-                },
-                indent=4,
-            )
+        data = json.dumps(self._buffer.export_snapshot(), indent=4)
         try:
             with open(args[0], "w", encoding="utf-8") as file:
                 file.write(data)
@@ -258,7 +239,7 @@ class Commands:
                         self._buffer.repeat_penalty = penalty
                 case "stream":
                     if (stream := self._number(args[1], int)) is not None:
-                        self._data["stream"] = stream & 1 == 1
+                        self._buffer.stream = stream & 1 == 1
                 case _:
                     self.sv.show_notification(f"command {args[0]} not found")
 
@@ -274,7 +255,9 @@ class Commands:
         with no argument the current values are shown
         """
         if len(args) == 0:
-            self.sv.show_notification(json.dumps(self._buffer.visual_data, indent=3))
+            self.sv.show_notification(
+                json.dumps(self._buffer.visual_snapshot(), indent=3)
+            )
         elif len(args) == 1:
             self.sv.show_notification("no data provided")
         else:

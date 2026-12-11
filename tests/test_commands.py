@@ -396,6 +396,11 @@ class TestVisual(CommandsTestCase):
         self.commands.execute(":v un me")
         self.assertEqual(self.sv.current_buffer.user_name, "me")
 
+    def test_valid_color_is_applied(self) -> None:
+        """Valid color is applied."""
+        self.commands.execute(":v uc 8b:1")
+        self.assertEqual(self.sv.current_buffer.user_color, "\033[31m")
+
     def test_invalid_color_is_reported(self) -> None:
         """Invalid color is reported."""
         self.commands.execute(":v uc nonsense")
